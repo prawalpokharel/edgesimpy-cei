@@ -13,29 +13,38 @@ from edge_sim_py import Simulator
 from .baselines import BestFit, FirstFit, WorstFitMigration
 from .evaluation import Harness
 from .mobility import central_pathway
-from .policy import CriticalityAwarePlacement, LatencyAwarePlacement, SLAFilteredPlacement
+from .policy import (
+    CriticalityAwarePlacement,
+    LatencyAwarePlacement,
+    SLAFilteredPlacement,
+    WholeChainLatencyPlacement,
+)
 
 POLICIES = {
     "first_fit": lambda: FirstFit(),
     "best_fit": lambda: BestFit(),
     "worst_fit": lambda: WorstFitMigration(),
-    "latency_aware": lambda: LatencyAwarePlacement(),
-    "cei": lambda: CriticalityAwarePlacement(),
-    "cei_no_centrality": lambda: CriticalityAwarePlacement(g=0.0),
-    "sla_balanced": lambda: SLAFilteredPlacement(rule="balanced"),
-    "sla_least_central": lambda: SLAFilteredPlacement(rule="least_central"),
+    "latency_aware": lambda **kw: LatencyAwarePlacement(**kw),
+    "latency_chain": lambda **kw: WholeChainLatencyPlacement(**kw),
+    "cei": lambda **kw: CriticalityAwarePlacement(**kw),
+    "cei_no_centrality": lambda **kw: CriticalityAwarePlacement(**{"g": 0.0, **kw}),
+    "sla_balanced": lambda **kw: SLAFilteredPlacement(rule="balanced", **kw),
+    "sla_least_central": lambda **kw: SLAFilteredPlacement(rule="least_central", **kw),
 }
 
 
 def make_policy(name: str):
-    """A policy by name. ``cei:lam=0.1,g=1.0`` builds the criticality-aware policy with those settings."""
-    if name.startswith("cei:"):
-        kwargs = {}
-        for part in name[4:].split(","):
-            key, value = part.split("=")
-            kwargs[key] = value.lower() == "true" if value.lower() in ("true", "false") else float(value)
-        return CriticalityAwarePlacement(**kwargs)
-    return POLICIES[name]()
+    """A policy by name, with optional settings after a colon.
+
+    ``cei:lam=0.1,g=1.0`` sets the CEI weights. ``cei:whole_chain=false`` and
+    ``sla_least_central:whole_chain=false`` restore the policies of result rounds 1 to 3.
+    """
+    base, _, settings = name.partition(":")
+    kwargs = {}
+    for part in filter(None, settings.split(",")):
+        key, value = part.split("=")
+        kwargs[key] = value.lower() == "true" if value.lower() in ("true", "false") else float(value)
+    return POLICIES[base](**kwargs)
 
 
 def simulate(
@@ -47,14 +56,19 @@ def simulate(
     failure_mode: str = "central",
     warmup: int = 300,
     extra_fractions=(),
+    registry_hosts_fail: bool = False,
+    repair_after: int | None = None,
 ) -> dict:
-    """Simulate ``horizon`` one-second steps and return the harness summary."""
+    """Simulate ``horizon`` one-second steps and return the harness summary.
+
+    See ``evaluation.Harness`` for the failure settings.
+    """
     random.seed(seed)
     np.random.seed(seed)
     policy = make_policy(policy_name)
     harness = Harness(
         policy, horizon=horizon, fail_step=fail_step, failure_mode=failure_mode, seed=seed, warmup=warmup,
-        extra_fractions=extra_fractions,
+        extra_fractions=extra_fractions, registry_hosts_fail=registry_hosts_fail, repair_after=repair_after,
     )
     sim = Simulator(
         tick_duration=1,

@@ -53,18 +53,20 @@ The default weights are α = 0.40, β = 0.35 and γ = 0.25.
 
 where *p* is each server's share of utilisation, *Φ* is the score-weighted load share and *E* is cluster power divided by maximum power, from each server's own EdgeSimPy power model. λ = 0.35 and g = 0.5 are the defaults from the IEMCON 2026 study. When no server meets the SLA, the lowest-delay server is used.
 
-**Chains move as units.** An EdgeSimPy application is up only when every service in its chain is up, so a chain split over three servers is exposed to three failures. The head of a chain is placed by the objective together with the rest of the chain, and each later service stays with the previous one when that host can take it within the SLA. Applications are spread across servers. The services of one application are not.
+**Chains move as units.** An EdgeSimPy application is up only when every service in its chain is up, so a chain split over three servers is exposed to three failures. The policy looks for one server with room for the whole chain. It splits a chain only when no such server meets the SLA and a split has a lower delay. Applications are spread across servers. The services of one application are not.
 
-**Migration.** When an application misses its SLA (for example because its user moved) and every service in it has been still for 10 steps, the chain is re-planned and the services whose host changes are migrated, if the new plan lowers the delay. `LatencyAwarePlacement` uses the same loop and picks the lowest-delay host, but it chooses a host for each service separately, while CEI places a chain as a unit. The two policies therefore differ in chain handling as well as in host choice. Moves are carried out service by service, so a chain can be split if the target server fills up.
+**Migration.** When an application misses its SLA (for example because its user moved) and every service in it has been still for 10 steps, the chain is re-planned and the services whose host changes are migrated, if the new plan lowers the delay. Room is checked for every service first, so either all planned moves start or none do. `WholeChainLatencyPlacement` uses the same loop and picks the lowest-delay host, so it differs from CEI only in how it ranks hosts.
+
+**Behaviour behind the published results.** The tables below were made with an earlier migration step, which could leave part of a chain behind, and with `LatencyAwarePlacement`, which chooses a host for each service separately. `whole_chain=False` restores that step for the CEI and SLA-filtered policies (`cei:whole_chain=false` in `simulate`). `LatencyAwarePlacement` is unchanged.
 
 ## What else is in the package
 
 | Module | Contents |
 |---|---|
 | `baselines` | First-fit (the placement tutorial), best-fit (the dataset generator's rule), worst-fit with migration (the migration tutorial) |
-| `policy` | Besides the CEI policy: `LatencyAwarePlacement`, and `SLAFilteredPlacement` with `rule="balanced"` or `rule="least_central"`, which share the CEI policy's SLA filter and chain units |
+| `policy` | Besides the CEI policy: `WholeChainLatencyPlacement` (`latency_chain` in `simulate`), the older `LatencyAwarePlacement`, and `SLAFilteredPlacement` with `rule="balanced"` or `rule="least_central"`, which share the CEI policy's SLA filter and chain units |
 | `mobility` | `central_pathway`: Pathway mobility with destinations drawn in proportion to centrality^k |
-| `failures` | Correlated failures: most-central sites, a site and its neighbours, random sites. Analytic blast radius under the current placement, and dynamic server failure injection during a run |
+| `failures` | Correlated failures: the most central servers, the servers with the most users, a site and all its neighbours, random servers. Registry hosts are spared unless you let them fail, and failed servers can return after a repair time. Analytic blast radius under the current placement, and dynamic failure injection during a run |
 | `evaluation` | A policy-agnostic harness that measures SLA violations, delay, power, migrations, failure snapshots and recovery the same way for every policy |
 | `screening` | `screen()`: the correlation between site centrality and the number of users. When it is high, centrality only repeats demand and a structure-aware policy has little to add |
 | `scenarios` | Larger scenarios built with EdgeSimPy's own dataset generator (hexagonal grid, hexagonal mesh or Barabási–Albert topology, its six server models), and `build_graph_scenario` for any geocoded network graph, such as an Internet Topology Zoo map |
@@ -77,7 +79,7 @@ where *p* is each server's share of utilisation, *Φ* is the score-weighted load
 >
 > - **Baseline.** `LatencyAwarePlacement` re-plans one service at a time, while CEI moves whole chains. Part of CEI's advantage comes from this and has nothing to do with criticality. Against a baseline that moves whole chains, expect smaller gains on the generated maps. The 6% gain on the real networks may disappear.
 > - **Central failure.** The servers that fail are ranked by the same centrality that least-central placement avoids, so this test favours that rule. It also favours CEI over latency-aware placement, because CEI uses the same centrality. In a small check where the servers with the most users failed, CEI hit fewer users than least-central on the generated maps, with no clear difference on the real networks.
-> - **Migration.** When a target server fills up, part of a chain can stay behind. This affects every policy that uses the shared placement loop, so any of the results for those policies may change.
+> - **Migration.** When a target server fills up, part of a chain can stay behind. This affects every policy that uses the shared placement loop, so any of the results for those policies may change. The code now moves a chain completely or not at all, but these results predate that fix.
 >
 > The numbers below are the original ones. The main comparisons will be rerun on new seeds, and the analysis plan will be published first.
 

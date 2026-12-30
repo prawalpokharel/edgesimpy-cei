@@ -5,13 +5,14 @@ as an EdgeSimPy resource management policy, together with the tutorial
 baselines, correlated failure injection and a policy-agnostic measurement harness.
 """
 
-from .policy import CriticalityAwarePlacement, LatencyAwarePlacement
+from .policy import CriticalityAwarePlacement, LatencyAwarePlacement, WholeChainLatencyPlacement
 from .scoring import composite_centrality, demand_entropy, placement_objective, server_scores
 from .screening import screen
 
 __all__ = [
     "CriticalityAwarePlacement",
     "LatencyAwarePlacement",
+    "WholeChainLatencyPlacement",
     "composite_centrality",
     "demand_entropy",
     "placement_objective",

@@ -1,6 +1,6 @@
 """Latency-aware and criticality-aware service placement for EdgeSimPy.
 
-Both policies are callables that EdgeSimPy runs once per time step through
+The policies are callables that EdgeSimPy runs once per time step through
 ``Simulator(resource_management_algorithm=policy)``. They share one control loop:
 
 1. Place every service that has no host, application by application, in the order
@@ -10,12 +10,19 @@ Both policies are callables that EdgeSimPy runs once per time step through
    ``cooldown`` steps, re-plan the chain and migrate the services whose host
    changes, if the new plan lowers the estimated delay.
 
-They differ in how a host is chosen, and in chain handling: the latency-aware
-policy chooses a host for each service separately, while the criticality-aware
-policy places a chain as a unit.
+With ``whole_chain`` on, a plan covers the whole chain. The policy first looks for
+one server with room for every service. It splits the chain only when no such
+server meets the SLA and a split has a lower delay. Every plan is checked against
+the free CPU, memory and disk of its target servers before any service moves, so
+either all planned moves start or none do.
 
-* ``LatencyAwarePlacement`` (the common "follow the user" heuristic) picks the
-  host with the lowest estimated application delay.
+* ``WholeChainLatencyPlacement`` picks the host with the lowest estimated
+  application delay, with ``whole_chain`` on. It is the latency baseline to compare
+  the criticality-aware policy with.
+* ``LatencyAwarePlacement`` is the baseline of result rounds 1 to 3. It chooses a
+  host for each service separately, so it can keep a chain on a distant server
+  when moving only one of its services would raise the delay. It is kept so those
+  results can be reproduced.
 * ``CriticalityAwarePlacement`` keeps only hosts that meet the delay SLA and
   among them maximises the placement objective of Pokharel's Centrality-Entropy
   Index (IEMCON 2026): spread load (entropy), keep load off high-criticality
@@ -30,10 +37,12 @@ from collections import defaultdict, deque
 from types import SimpleNamespace
 
 from edge_sim_py.components.application import Application
+from edge_sim_py.components.container_image import ContainerImage
+from edge_sim_py.components.container_layer import ContainerLayer
 from edge_sim_py.components.edge_server import EdgeServer
 from edge_sim_py.components.topology import Topology
 
-from .scoring import composite_centrality, placement_objective, server_scores, switch_delays
+from .scoring import composite_centrality, failed_switches, placement_objective, server_scores, switch_delays
 
 INF = float("inf")
 
@@ -54,6 +63,28 @@ def planned_host(service):
     if m is not None and m["end"] is None:
         return m["target"]
     return service.server
+
+
+def has_room(server, services) -> bool:
+    """Can ``server`` take all of ``services`` at once?
+
+    Services already on ``server`` need nothing. The others need free CPU and
+    memory for their sum, and disk for the image layers the server lacks, each
+    layer counted once.
+    """
+    incoming = [svc for svc in services if planned_host(svc) is not server]
+    if sum(svc.cpu_demand for svc in incoming) > server.cpu - server.cpu_demand:
+        return False
+    if sum(svc.memory_demand for svc in incoming) > server.memory - server.memory_demand:
+        return False
+    present = {layer.digest for layer in server.container_layers}
+    present |= {layer.digest for layer in server.waiting_queue}
+    present |= {flow.metadata["object"].digest for flow in server.download_queue}
+    wanted = set()
+    for svc in incoming:
+        wanted |= set(ContainerImage.find_by(attribute_name="digest", attribute_value=svc.image_digest).layers_digests)
+    size = sum(ContainerLayer.find_by(attribute_name="digest", attribute_value=d).size for d in wanted - present)
+    return size <= server.disk - server.disk_demand
 
 
 def server_power(server, cpu_demand: float, idle_off: bool = True) -> float:
@@ -78,12 +109,15 @@ def max_power(server) -> float:
 
 
 class _ChainPlacement:
-    """Shared control loop. Subclasses implement ``rank_hosts``."""
+    """Shared control loop. Subclasses implement ``rank_hosts`` and ``rank_unit``."""
 
     name = "base"
+    chain_affinity = True
 
-    def __init__(self, cooldown: int = 10):
+    def __init__(self, cooldown: int = 10, whole_chain: bool = True):
         self.cooldown = cooldown
+        self.whole_chain = whole_chain
+        self._down = frozenset()
         self._delays = None
         self._topology = None
         self.migrations_started = 0
@@ -91,10 +125,14 @@ class _ChainPlacement:
     # topology helpers -------------------------------------------------------
     def _refresh(self):
         topology = Topology.first()
+        down = failed_switches(topology)
         if topology is not self._topology:
             self._topology = topology
-            self._delays = switch_delays(topology)
+            self._delays = None
             self._centrality = composite_centrality(topology)
+        if self._delays is None or down != self._down:
+            self._down = down
+            self._delays = switch_delays(topology, down)
 
     def link_delay(self, bs_a, bs_b) -> float:
         if bs_a is bs_b:
@@ -105,10 +143,13 @@ class _ChainPlacement:
         """Estimated worst user delay of ``app`` given service -> server ``hosts``.
 
         Services without a host are skipped, which treats them as co-located with
-        the previous service in the chain.
+        the previous service in the chain. Users at a failed site are left out,
+        because no placement can reach them.
         """
         worst = 0.0
         for user in app.users:
+            if user.base_station.network_switch in self._down:
+                continue
             delay = user.base_station.wireless_delay
             prev = user.base_station
             for svc in app.services:
@@ -149,6 +190,43 @@ class _ChainPlacement:
             return None
         return self.rank_hosts(service, app, hosts, cands)[0]
 
+    # plans for a whole chain ----------------------------------------------------
+    def rank_unit(self, app, hosts: dict, candidates: list) -> list:
+        """Rank ``candidates``, each of which has room for the whole chain of ``app``."""
+        raise NotImplementedError
+
+    def _split_plan(self, app):
+        """One host per service, head first, with room reserved for every service."""
+        plan = dict.fromkeys(app.services)
+        for svc in app.services:
+            cands = [
+                s for s in self.servers() if has_room(s, [svc] + [o for o, host in plan.items() if host is s])
+            ]
+            if not cands:
+                return None
+            plan[svc] = self.rank_hosts(svc, app, plan, cands)[0]
+        return plan
+
+    def plan_chain(self, app):
+        """Service -> server for every service of ``app``, or ``None`` if they do not all fit.
+
+        A single server is used if it meets the SLA. Otherwise the split plan is
+        used when its delay is lower.
+        """
+        plans = []
+        if self.chain_affinity:
+            cands = [s for s in self.servers() if has_room(s, app.services)]
+            if cands:
+                target = self.rank_unit(app, self.current_hosts(app), cands)[0]
+                plan = dict.fromkeys(app.services, target)
+                if self.chain_delay(app, plan) <= self.sla(app):
+                    return plan
+                plans.append(plan)
+        split = self._split_plan(app)
+        if split is not None:
+            plans.append(split)
+        return min(plans, key=lambda plan: self.chain_delay(app, plan)) if plans else None
+
     # per-step hook ------------------------------------------------------------
     def observe(self, step: int):
         """Called once per step before any decision (subclasses keep history here)."""
@@ -162,6 +240,13 @@ class _ChainPlacement:
         # 1. initial placement and re-placement of services that lost their host
         for app in apps:
             hosts = self.current_hosts(app)
+            if self.whole_chain and all(host is None for host in hosts.values()):
+                plan = self.plan_chain(app)
+                if plan is not None:
+                    for svc, host in plan.items():
+                        svc.provision(target_server=host)
+                    continue
+            # part of the chain is still up, or the chain does not fit: place what can be placed
             for svc in app.services:
                 if svc.server is None and not svc.being_provisioned:
                     host = self.choose(svc, app, hosts)
@@ -180,6 +265,16 @@ class _ChainPlacement:
             now = self.chain_delay(app, hosts)
             if now <= self.sla(app):
                 continue
+            if self.whole_chain:
+                plan = self.plan_chain(app)
+                if plan is None or self.chain_delay(app, plan) >= now:
+                    continue
+                for svc in services:
+                    if plan[svc] is not hosts[svc]:
+                        svc.provision(target_server=plan[svc])
+                        self.migrations_started += 1
+                continue
+            # rounds 1 to 3: no room is reserved, so a service whose target has filled up stays behind
             plan = dict(hosts)
             for svc in services:
                 host = self.choose(svc, app, plan)
@@ -199,9 +294,16 @@ class _ChainPlacement:
 
 
 class LatencyAwarePlacement(_ChainPlacement):
-    """Follow-the-user baseline: the host with the lowest estimated app delay."""
+    """Follow-the-user baseline of rounds 1 to 3: the lowest-delay host for each service.
+
+    Services are chosen one at a time. Use ``WholeChainLatencyPlacement`` to compare
+    with policies that move whole chains.
+    """
 
     name = "latency-aware"
+
+    def __init__(self, cooldown: int = 10):
+        super().__init__(cooldown=cooldown, whole_chain=False)
 
     def rank_hosts(self, service, app, hosts, candidates):
         def key(server):
@@ -209,6 +311,29 @@ class LatencyAwarePlacement(_ChainPlacement):
             trial[service] = server
             free = (server.cpu - server.cpu_demand) / server.cpu
             return (self.chain_delay(app, trial), -free, server.id)
+
+        return sorted(candidates, key=key)
+
+
+class WholeChainLatencyPlacement(LatencyAwarePlacement):
+    """Follow-the-user baseline that moves whole chains.
+
+    Picks the server with the lowest estimated application delay among those with
+    room for the whole chain. Ties go to the larger free CPU share after placement,
+    then the lower id.
+    """
+
+    name = "latency-chain"
+
+    def __init__(self, cooldown: int = 10):
+        super().__init__(cooldown=cooldown)
+        self.whole_chain = True
+
+    def rank_unit(self, app, hosts, candidates):
+        def key(server):
+            incoming = sum(svc.cpu_demand for svc in app.services if hosts[svc] is not server)
+            free = (server.cpu - server.cpu_demand - incoming) / server.cpu
+            return (round(self.chain_delay(app, dict.fromkeys(app.services, server)), 9), -free, server.id)
 
         return sorted(candidates, key=key)
 
@@ -244,15 +369,18 @@ class CriticalityAwarePlacement(_ChainPlacement):
             SLA, and the CEI objective chooses within that tier. 0 turns tiers off.
             With one tier per server this becomes least-central placement with the
             CEI objective as a tie-break.
+        whole_chain: plan and move each chain as a whole (see the module docstring).
+            ``False`` restores the migration step of result rounds 1 to 3, which
+            could leave part of a chain behind.
     """
 
     name = "criticality-aware"
 
     def __init__(
         self, lam=0.35, g=0.5, weights=None, risk=None, window=60, cooldown=10, chain_affinity=True, idle_off=False,
-        protect_fraction=0.0, centrality_bands=0,
+        protect_fraction=0.0, centrality_bands=0, whole_chain=True,
     ):
-        super().__init__(cooldown=cooldown)
+        super().__init__(cooldown=cooldown, whole_chain=whole_chain)
         self.lam, self.g = lam, g
         self.weights, self.risk = weights, risk
         self.chain_affinity, self.idle_off = chain_affinity, idle_off
@@ -321,6 +449,9 @@ class CriticalityAwarePlacement(_ChainPlacement):
                 return [prev_host] + self._rank(service, app, hosts, rest, [service], sla)
         unit = self._unit(service, app) if self.chain_affinity else [service]
         return self._rank(service, app, hosts, candidates, unit, sla)
+
+    def rank_unit(self, app, hosts, candidates):
+        return self._rank(app.services[0], app, hosts, candidates, list(app.services), self.sla(app))
 
     def _rank(self, service, app, hosts, candidates, unit, sla):
         if not candidates:
