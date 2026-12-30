@@ -10,7 +10,9 @@ Both policies are callables that EdgeSimPy runs once per time step through
    ``cooldown`` steps, re-plan the chain and migrate the services whose host
    changes, if the new plan lowers the estimated delay.
 
-They differ only in how a host is chosen:
+They differ in how a host is chosen, and in chain handling: the latency-aware
+policy chooses a host for each service separately, while the criticality-aware
+policy places a chain as a unit.
 
 * ``LatencyAwarePlacement`` (the common "follow the user" heuristic) picks the
   host with the lowest estimated application delay.
