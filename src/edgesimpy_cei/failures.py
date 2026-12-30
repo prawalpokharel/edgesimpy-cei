@@ -12,7 +12,13 @@ because no placement could have saved them.
 
 ``inject_server_failure`` is dynamic: during a simulation it marks servers as
 unavailable and takes their services down, so the running policy has to place
-them again. Network switches keep routing in this mode.
+them again. Network switches keep routing in this mode. ``fail_sites`` also takes
+the switches of whole sites down, for the policies and for the harness.
+``restore_servers`` and ``restore_sites`` bring them back. EdgeSimPy's own
+``User.delays`` and its container downloads keep using the full network.
+
+By default servers that host a container registry never fail, so a service can
+always be pulled again. Pass ``protect_registries=False`` to let them fail.
 """
 
 from __future__ import annotations
@@ -28,7 +34,7 @@ from edge_sim_py.components.service import Service
 from edge_sim_py.components.topology import Topology
 
 from .policy import in_flight, last_migration, planned_host
-from .scoring import composite_centrality
+from .scoring import composite_centrality, failed_switches, surviving_graph
 
 INF = float("inf")
 
@@ -37,21 +43,56 @@ def registry_hosts() -> set:
     return {s for s in EdgeServer.all() if s.container_registries}
 
 
-def failure_candidates() -> list:
-    """Servers that may fail. Registry hosts are protected so services can always be re-pulled."""
-    protected = registry_hosts()
+def failure_candidates(protect_registries: bool = True) -> list:
+    """Servers that may fail. Registry hosts are protected by default, so services can be re-pulled."""
+    protected = registry_hosts() if protect_registries else set()
     return [s for s in EdgeServer.all() if s not in protected]
 
 
-def central_servers(k: int) -> list:
-    """The ``k`` failure candidates whose switch has the highest composite centrality."""
+def central_servers(k: int, protect_registries: bool = True) -> list:
+    """The ``k`` failure candidates whose switch has the highest composite centrality.
+
+    Least-central placement and the CEI policies use the same centrality, so this
+    failure favours them. Report ``busiest_servers`` next to it.
+    """
     cen = composite_centrality(Topology.first())
-    cands = failure_candidates()
+    cands = failure_candidates(protect_registries)
     return sorted(cands, key=lambda s: (-cen.get(s.base_station.network_switch, 0.0), s.id))[:k]
 
 
+def busiest_servers(k: int, protect_registries: bool = True) -> list:
+    """The ``k`` failure candidates that serve the most users under the current placement.
+
+    A server serves a (user, application) pair when it hosts any service of the
+    application. The victims depend on the policy, so this is each policy's own
+    worst case by load.
+    """
+    served = dict.fromkeys(failure_candidates(protect_registries), 0)
+    for app in Application.all():
+        for host in {planned_host(svc) for svc in app.services}:
+            if host in served:
+                served[host] += len(app.users)
+    return sorted(served, key=lambda s: (-served[s], s.id))[:k]
+
+
+def neighbourhood_sites(rng: random.Random, hops: int = 1, protect_registries: bool = True) -> set:
+    """Every site within ``hops`` of a random base station, with or without a server.
+
+    The centre is drawn from all sites. Sites with a protected registry host are
+    left out.
+    """
+    centre = rng.choice(sorted(BaseStation.all(), key=lambda b: b.id))
+    near = nx.single_source_shortest_path_length(Topology.first(), centre.network_switch, cutoff=hops)
+    spared = sites_of(registry_hosts()) if protect_registries else set()
+    return {sw.base_station for sw in near} - spared
+
+
 def region_servers(rng: random.Random, hops: int = 1) -> list:
-    """Servers within ``hops`` of a random base station that hosts a failure candidate."""
+    """Servers within ``hops`` of a random base station that hosts a failure candidate.
+
+    The neighbourhood failure of result rounds 1 to 3. Neighbouring sites without a
+    server keep routing. ``neighbourhood_sites`` fails those too.
+    """
     topo = Topology.first()
     cands = failure_candidates()
     if not cands:
@@ -62,23 +103,9 @@ def region_servers(rng: random.Random, hops: int = 1) -> list:
     return [s for s in cands if s.base_station in sites]
 
 
-def random_servers(rng: random.Random, k: int) -> list:
-    cands = sorted(failure_candidates(), key=lambda s: s.id)
+def random_servers(rng: random.Random, k: int, protect_registries: bool = True) -> list:
+    cands = sorted(failure_candidates(protect_registries), key=lambda s: s.id)
     return rng.sample(cands, min(k, len(cands)))
-
-
-def surviving_graph(topology, failed_switches) -> nx.Graph:
-    """A plain ``networkx.Graph`` copy of the topology without the failed switches.
-
-    ``Topology.subgraph`` would build a new ``Topology`` object, which EdgeSimPy
-    registers as an extra agent with no model, so a plain graph is used instead.
-    """
-    g = nx.Graph()
-    g.add_nodes_from(n for n in topology.nodes if n not in failed_switches)
-    for u, v, link in topology.edges(data=True):
-        if u not in failed_switches and v not in failed_switches:
-            g.add_edge(u, v, delay=link["delay"])
-    return g
 
 
 def _chain_delay(user, app, hosts: dict, delays: dict) -> float:
@@ -129,6 +156,9 @@ def site_blast_radius(failed_sites, base_delays: dict | None = None) -> dict:
                 out["sla_broken"] += 1
     broken = out["server_loss"] + out["path_broken"] + out["sla_broken"]
     out["blast_radius"] = broken / out["pairs_up"] if out["pairs_up"] else 0.0
+    # the same count as a share of all pairs, comparable when policies lose different sites
+    pairs = out["pairs_up"] + out["unservable"]
+    out["blast_radius_all"] = broken / pairs if pairs else 0.0
     out["services_lost"] = sum(1 for s in Service.all() if planned_host(s) in failed_servers)
     out["failed_servers"] = len(failed_servers)
     return out
@@ -146,6 +176,8 @@ def inject_server_failure(servers) -> list:
     * A service moving away from a failed server keeps its migration and is down
       until that migration finishes.
     * A migration into a failed server is cancelled and its reservation released.
+    * A registry on a failed server stops serving layers. Downloads from it start
+      again from another registry, or wait until one is back.
 
     Returns the services that lost their host.
     """
@@ -153,9 +185,15 @@ def inject_server_failure(servers) -> list:
     lost = []
     for server in failed:
         server.available = False
+        for layer in server.waiting_queue:
+            server.disk_demand -= layer.size
         server.waiting_queue = []
         for registry in server.container_registries:
-            registry.available = False
+            # detached, because EdgeSimPy sets ``available`` back to True on the next step
+            registry.server = None
+    if any(server.container_registries for server in failed):
+        _restart_downloads(failed)
+        _hold_or_resume_downloads()
     for svc in Service.all():
         m = last_migration(svc)
         moving = in_flight(svc)
@@ -180,6 +218,66 @@ def inject_server_failure(servers) -> list:
                 _drop(svc)
                 lost.append(svc)
     return lost
+
+
+def restore_servers(servers) -> None:
+    """Bring failed servers back, empty, with their registries and downloaded layers."""
+    for server in servers:
+        server.available = True
+        for registry in server.container_registries:
+            registry.server = server
+    _hold_or_resume_downloads()
+
+
+def fail_sites(sites) -> list:
+    """Take whole sites down: their switches stop routing and their servers fail."""
+    topo = Topology.first()
+    topo._cei_failed_switches = failed_switches(topo) | {bs.network_switch for bs in sites}
+    return inject_server_failure([s for s in EdgeServer.all() if s.base_station in sites])
+
+
+def restore_sites(sites) -> None:
+    """Undo ``fail_sites``."""
+    topo = Topology.first()
+    topo._cei_failed_switches = failed_switches(topo) - {bs.network_switch for bs in sites}
+    restore_servers([s for s in EdgeServer.all() if s.base_station in sites])
+
+
+def _restart_downloads(failed):
+    """Stop layer downloads served by a failed registry host and queue the layers again."""
+    topo = Topology.first()
+    for target in EdgeServer.all():
+        for flow in [f for f in target.download_queue if f.source in failed]:
+            for u, v in zip(flow.path, flow.path[1:]):
+                topo[u][v]["active_flows"].remove(flow)
+            flow.status = "cancelled"
+            target.download_queue.remove(flow)
+            layer = flow.metadata["object"]
+            if target.available:
+                target.waiting_queue.append(layer)
+            else:
+                target.disk_demand -= layer.size
+
+
+def _hold_or_resume_downloads():
+    """Pause all layer downloads while a layer has no working registry.
+
+    EdgeSimPy raises an error when it starts a download that no registry can serve.
+    """
+    known, live = set(), set()
+    for host in registry_hosts():
+        layers = {layer.digest for layer in host.container_layers}
+        known |= layers
+        if host.available:
+            live |= layers
+    for server in EdgeServer.all():
+        if known - live:
+            if not hasattr(server, "_cei_downloads"):
+                server._cei_downloads = server.max_concurrent_layer_downloads
+                server.max_concurrent_layer_downloads = 0
+        elif hasattr(server, "_cei_downloads"):
+            server.max_concurrent_layer_downloads = server._cei_downloads
+            del server._cei_downloads
 
 
 def _drop(svc):

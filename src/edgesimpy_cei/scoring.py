@@ -112,6 +112,26 @@ def placement_objective(load, criticality, energy_norm: float, lam: float = 0.35
     return (1 - lam) * (h - g * phi) - lam * energy_norm
 
 
-def switch_delays(topology: nx.Graph) -> dict:
-    """All-pairs shortest-path delay between network switches (link attribute ``delay``)."""
-    return dict(nx.all_pairs_dijkstra_path_length(topology, weight="delay"))
+def failed_switches(topology) -> frozenset:
+    """Network switches that are down now (see ``failures.fail_sites``)."""
+    return frozenset(getattr(topology, "_cei_failed_switches", ()))
+
+
+def surviving_graph(topology, failed_switches) -> nx.Graph:
+    """A plain ``networkx.Graph`` copy of the topology without the failed switches.
+
+    ``Topology.subgraph`` would build a new ``Topology`` object, which EdgeSimPy
+    registers as an extra agent with no model, so a plain graph is used instead.
+    """
+    g = nx.Graph()
+    g.add_nodes_from(n for n in topology.nodes if n not in failed_switches)
+    for u, v, link in topology.edges(data=True):
+        if u not in failed_switches and v not in failed_switches:
+            g.add_edge(u, v, delay=link["delay"])
+    return g
+
+
+def switch_delays(topology: nx.Graph, failed=frozenset()) -> dict:
+    """All-pairs shortest-path delay between working switches (link attribute ``delay``)."""
+    graph = surviving_graph(topology, failed) if failed else topology
+    return dict(nx.all_pairs_dijkstra_path_length(graph, weight="delay"))
