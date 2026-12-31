@@ -2,14 +2,15 @@
 
     python experiments/analyze_round4.py results/round4
 
-Writes ``main_tests.csv`` (the 27 main tests), ``secondary.csv``, ``runs.csv``
-and ``checks.json`` next to ``runs.jsonl``. Needs pandas.
+Writes ``main_tests.csv`` (the 27 main tests), ``secondary.csv``, ``added_afterwards.csv``,
+``runs.csv`` and ``checks.json`` next to ``runs.jsonl``. Needs pandas.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -114,7 +115,8 @@ def main():
     show = ["family", "baseline", "metric", "change_pct", "change_low", "change_high", "p_holm", "result"]
     print(tests[show].round(3).to_string(index=False))
 
-    pairs = [("cei", b) for b in POLICIES[1:]] + [("latency_chain", "latency_aware")]
+    order = ["cei", "cei:centrality_bands=3", *(p for p in POLICIES[1:] if p != "cei:centrality_bands=3")]
+    pairs = list(combinations(order, 2))
     done = set(zip(tests.family, tests.policy, tests.baseline, tests.metric))
     rows = [
         {"part": "main", "variant": "base", "failure_mode": "before failure", **paired(before, f, p, b, m)}
@@ -132,6 +134,18 @@ def main():
             rows += [{"part": part, "variant": variant, "failure_mode": mode, **paired(table, f, p, b, m)}
                      for p, b in (pairs if part == "main" else three) for m in metrics]
     pd.DataFrame(rows).to_csv(a.folder / "secondary.csv", index=False)
+
+    # not in the plan: also count users whose own site failed. Each policy loses different sites
+    # when the busiest servers fail, so leaving these users out affects the policies differently.
+    own = grid[grid.failure_mode == "central"].copy()
+    affected = []
+    for kind in ("central", "busiest", "random"):
+        users = own[f"{kind}_pairs_up"] + own[f"{kind}_unservable"]
+        own[f"{kind}_hit_or_at_failed_site"] = own[f"{kind}_blast_radius_all"] + own[f"{kind}_unservable"] / users
+        affected.append(f"{kind}_hit_or_at_failed_site")
+    table = units(own, affected)
+    extra = [paired(table, f, "cei", b, m) for f in families for b in POLICIES[1:] for m in affected]
+    pd.DataFrame(extra).to_csv(a.folder / "added_afterwards.csv", index=False)
     print(len(rows), "secondary comparisons")
 
 

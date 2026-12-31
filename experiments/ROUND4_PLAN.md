@@ -152,4 +152,5 @@ The runs use EdgeSimPy at commit 76eb5ea and this package at the commit that con
 
 ## Change log
 
-None yet.
+- **30 December 2026, after the runs:** `analyze_round4.py` left out some of the secondary policy comparisons promised above. It now covers every pair of policies. The main tests and the secondary results it had already produced are unchanged.
+- **30 December 2026, after the runs:** two comparisons were added to the README. One also counts users whose own site failed, because each policy loses different sites when the busiest servers fail (`added_afterwards.csv`). The other compares random failures when registry hosts can fail too. Both are labelled as added afterwards.

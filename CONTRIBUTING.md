@@ -6,7 +6,7 @@ Thanks for taking a look. Bug reports, results from your own system and pull req
 
 Issues labelled [`good first issue`](https://github.com/prawalpokharel/edgesimpy-cei/labels/good%20first%20issue) are small and self-contained. Some other things that would help:
 
-- Re-run the round-1 sweep with lambda = 0.9 on fresh seeds (see "Which policy to use")
+- Re-run the round-1 sweep with lambda = 0.9 on fresh seeds (see [the earlier results](experiments/ROUNDS_1_TO_3.md#which-policy-to-use))
 - Add a scenario where idle servers can be switched off
 - Port the tutorial notebook to a plain script that CI can run
 

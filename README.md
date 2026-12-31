@@ -53,11 +53,11 @@ The default weights are α = 0.40, β = 0.35 and γ = 0.25.
 
 where *p* is each server's share of utilisation, *Φ* is the score-weighted load share and *E* is cluster power divided by maximum power, from each server's own EdgeSimPy power model. λ = 0.35 and g = 0.5 are the defaults from the IEMCON 2026 study. When no server meets the SLA, the lowest-delay server is used.
 
-**Chains move as units.** An EdgeSimPy application is up only when every service in its chain is up, so a chain split over three servers is exposed to three failures. The policy looks for one server with room for the whole chain. It splits a chain only when no such server meets the SLA and a split has a lower delay. Applications are spread across servers. The services of one application are not.
+**Chains move as units.** An EdgeSimPy application is up only when every service in its chain is up, so a chain split over three servers is exposed to three failures. The policy looks for one server with room for the whole chain. It splits a chain only when no such server meets the SLA and a split has a lower delay. After a failure, lost services are placed one by one if part of the chain is still up. Applications are spread across servers. The services of one application are not.
 
 **Migration.** When an application misses its SLA (for example because its user moved) and every service in it has been still for 10 steps, the chain is re-planned and the services whose host changes are migrated, if the new plan lowers the delay. Room is checked for every service first, so either all planned moves start or none do. `WholeChainLatencyPlacement` uses the same loop and picks the lowest-delay host, so it differs from CEI only in how it ranks hosts.
 
-**Behaviour behind the published results.** The tables below were made with an earlier migration step, which could leave part of a chain behind, and with `LatencyAwarePlacement`, which chooses a host for each service separately. `whole_chain=False` restores that step for the CEI and SLA-filtered policies (`cei:whole_chain=false` in `simulate`). `LatencyAwarePlacement` is unchanged.
+**Earlier behaviour.** Rounds 1 to 3 used an older migration step, which could leave part of a chain behind, and `LatencyAwarePlacement`, which chooses a host for each service separately. `whole_chain=False` restores that step for the CEI and SLA-filtered policies (`cei:whole_chain=false` in `simulate`).
 
 ## What else is in the package
 
@@ -75,68 +75,97 @@ where *p* is each server's share of utilisation, *Φ* is the score-weighted load
 
 ## Results
 
-> **Correction, 30 December 2026.** Some of the comparisons below are biased. Mark Colley (UCL) pointed out the first two problems, and checking them turned up the third.
->
-> - **Baseline.** `LatencyAwarePlacement` re-plans one service at a time, while CEI moves whole chains. Part of CEI's advantage comes from this and has nothing to do with criticality. Against a baseline that moves whole chains, expect smaller gains on the generated maps. The 6% gain on the real networks may disappear.
-> - **Central failure.** The servers that fail are ranked by the same centrality that least-central placement avoids, so this test favours that rule. It also favours CEI over latency-aware placement, because CEI uses the same centrality. In a small check where the servers with the most users failed, CEI hit fewer users than least-central on the generated maps, with no clear difference on the real networks.
-> - **Migration.** When a target server fills up, part of a chain can stay behind. This affects every policy that uses the shared placement loop, so any of the results for those policies may change. The code now moves a chain completely or not at all, but these results predate that fix.
->
-> The numbers below are the original ones. The main comparisons will be rerun on new seeds, and the analysis plan will be published first.
+> **Updated after a correction.** Mark Colley (UCL) pointed out in December 2026 that the earlier latency baseline was too weak and that the central-failure test favours least-central placement. Checking this also turned up a migration bug. The baseline and the bug are fixed, a busiest-server failure test was added, and the main comparisons were rerun on new seeds (round 4). The analysis plan was [published before the runs](experiments/ROUND4_PLAN.md). The earlier results and the full correction are in [ROUNDS_1_TO_3.md](experiments/ROUNDS_1_TO_3.md).
 
-Three rounds, about 26,300 simulations in all (including a superseded first pass of round 1). Every comparison is paired by scenario and given as the change with a 95% CI. "Central failure" means the most central 20% of servers fail, rounded up: 4 of 16 (25%) on the generated maps and 3 to 6 servers (20–27%) on the real networks. "Random failure" means the same number of randomly chosen servers fail together. Servers that host a container registry never fail in these tests.
+**In short:** no policy is best for every failure. Compared with a latency-aware policy, fewer users are hit under CEI when the busiest servers fail, and on the generated maps when the central ones fail. More are hit when random servers fail. Least-central placement is much better than CEI when central servers fail, and worse when the busiest ones do.
 
-### Against latency-aware placement
+Round 4 has 11,250 simulations. The main comparison uses 100 new scenarios for each generated topology and 10 new seeds on each of 28 real operator networks from the Internet Topology Zoo. All runs finished without errors.
 
-Latency-aware placement puts each service on the server that gives its application the lowest delay. Like CEI, it moves an application only after it misses its SLA. See the correction above before using these numbers. Round 2 used 100 new generated scenarios per topology and 28 real operator networks from the Internet Topology Zoo:
+### Users hit when servers fail
 
-| | Barabási–Albert, 49 sites | Hexagonal mesh, 49 sites | 28 real networks |
+About 20% of the servers fail together: 4 of 16 on the generated maps and 20–27% on the real networks. "Busiest" means the servers with the most users under the policy being tested. Servers that host a container registry are spared.
+
+A user is hit when their application loses a service, can no longer be reached, or newly misses its delay SLA. I compute this from the placement every 50 seconds from second 300 to second 850, before the servers fail at second 900, by removing the failed servers and the network switches at their sites. Users at a failed site are not counted as hit, because no placement could serve them, but they stay in the total.
+
+The table shows the change in the share of all users hit when CEI is used, with a 95% interval. Negative is better for CEI.
+
+| CEI compared with | Servers that fail | Barabási–Albert, 49 sites | Hexagonal mesh, 49 sites | 28 real networks |
+|---|---|---|---|---|
+| Whole-chain latency | Central | **−19%** (−23% to −15%) | **−14%** (−18% to −9%) | −3% (−5% to −1%), unclear |
+| | Busiest | **−7%** (−10% to −5%) | **−6%** (−8% to −4%) | **−14%** (−17% to −11%) |
+| | Random | **+6%** (+5% to +8%) | **+4%** (+2% to +6%) | **+6%** (+5% to +8%) |
+| SLA filter + least-central | Central | **+158%** (+128% to +199%) | **+94%** (+77% to +113%) | **+16%** (+13% to +20%) |
+| | Busiest | **−25%** (−27% to −22%) | **−18%** (−20% to −15%) | **−10%** (−12% to −8%) |
+| | Random | **+4%** (+1% to +6%) | **+4%** (+2% to +6%) | −2% (−3% to 0%), same |
+| CEI without centrality (`g=0`) | Central | **−10%** (−13% to −7%) | **−8%** (−13% to −4%) | **−3%** (−5% to −1%) |
+| | Busiest | 0% (−3% to +2%), same | −1% (−3% to +1%), same | **−5%** (−8% to −3%) |
+| | Random | +2% (0% to +3%), same | +1% (−1% to +2%), same | **+2%** (+1% to +3%) |
+
+Bold marks a difference after correcting for all 27 tests. "Same" means the whole interval is within ±5%. CEI hits fewer users in 12 tests and more in 9. Five are practically the same. One is unclear: its interval excludes zero, but its corrected p-value is 0.076.
+
+- **Against whole-chain latency:** this baseline moves whole chains, as CEI does, and picks the server with the lowest delay. It hits 6–11% fewer users than the old latency baseline when central servers fail, so CEI's earlier advantage was overstated.
+- **Against least-central:** the central test ranks servers by the same centrality this rule avoids, so it favours the rule. The busiest-server test favours policies that spread load, which CEI is built to do. Neither test is neutral between the two.
+- **What the centrality term adds:** 3–10% fewer users hit when central servers fail, and 5% fewer on the real networks when the busiest ones fail. Otherwise it makes little or no difference, and on the real networks it is 2% worse in random failures.
+- **Against plain load balancing** (`sla_balanced`, a secondary comparison): when the busiest servers fail, CEI shows no clear difference on the Barabási–Albert maps and hits 3% fewer users on the mesh and 10% fewer on the real networks. In random failures it hits 2% more users on the Barabási–Albert maps, with no clear difference elsewhere. It uses 4–7% less power.
+
+**Added after the runs:** each policy loses different sites when the busiest servers fail, so leaving out users at failed sites affects the policies differently. Counting those users as well gives these changes for the busiest-server test:
+
+| CEI compared with | Barabási–Albert | Hexagonal mesh | Real networks |
 |---|---|---|---|
-| Users hit by a central failure | −29% (−32% to −25%) | −20% (−24% to −16%) | −6% (−8% to −4%), better in 26 of 28 |
-| Users hit by a random failure | −9% | −7% | −1%, not significant |
-| SLA violations | −73% | −76% | −51% |
-| Mean delay | −2% | −4% | −5% |
-| Power, servers on | −2% | −1% | −1% |
-| Power, idle servers off | −1%, not significant | −1%, not significant | **+3%** |
-| Migrations | −75% | **+28%** | **+100%** |
+| Whole-chain latency | −16% (−19% to −13%) | −8% (−10% to −6%) | −18% (−21% to −14%) |
+| SLA filter + least-central | −19% (−22% to −17%) | −11% (−13% to −9%) | −3% (−6% to −1%) |
+| CEI without centrality | −6% (−9% to −4%) | −3% (−5% to −1%) | −10% (−13% to −6%) |
 
-### Against SLA filter + least-central
+CEI's gains over whole-chain latency and over CEI without centrality get larger. Its gain over least-central gets smaller, and on the real networks it falls from 10% to 3%.
 
-In these central and random failure tests, this rule matches or beats every CEI variant on users hit. The central test favours it, as the correction above explains. It places each application on the least central server that meets its SLA, using this package's SLA filter and chain units. Change for CEI (BA / hex / real networks; n.s. = not significant):
+### Delay, power and SLA violations
 
-| CEI variant | Users hit, central failure | Users hit, random failure | SLA violations | Mean delay | Power, servers on | Power, idle off |
-|---|---|---|---|---|---|---|
-| Untiered (default) | +125% / +109% / +15% | +6% / +5% / −0.5% n.s. | +166% / +8% n.s. / +23% | −4% / −5% / −2% | −4% / −3% / −2.5% | +10% / +1% / +2% |
-| `centrality_bands=3` | +11% / +9% / +2% n.s. | +2% / +2% / +1% n.s. | −9% n.s. / +33% / +6% n.s. | about 0 | −1% / −2% / −2% | about 0 / about 0 / −1% |
-| `centrality_bands=8` | +3% n.s. / +7% / +2% | about 0 | n.s. | about 0 | −0.4% / −0.7% / −0.8% | about 0 / −1% / −1% |
-| `centrality_bands=16` | 0% / +2% n.s. / 0% | about 0 | n.s. | about 0 | about 0 | about 0 |
+These results are secondary and are not corrected for multiple tests. Values are the change with CEI, for Barabási–Albert / hexagonal mesh / real networks. "n.s." means the interval includes zero. SLA violations are in percentage points.
 
-The same holds outside the main scenarios: with 2–10 ms links untiered CEI hits 87% (BA) and 63% (hex) more users in a central failure than least-central, and 50% more at 225 sites.
+| CEI compared with | Mean delay | Power, servers on | Power, idle servers off | SLA violations |
+|---|---|---|---|---|
+| Whole-chain latency | +3% / +3% / +4% | −5% / −3% / −2% | −3% / −1% / +2% | n.s. in all three |
+| SLA filter + least-central | −4% / −4% / −2% n.s. | −4% / −3% / −3% | +9% / +2% / +3% | n.s. / n.s. / +0.6 points (3.2% against 2.6%) |
 
-### Governance tiers (round 3)
+The large SLA advantage reported earlier came from the old latency baseline. Against whole-chain latency there is no clear difference.
 
-`centrality_bands=k` uses CEI's governance term as hard tiers. Each chain goes to the least central of k centrality tiers that can host it within its SLA, and the CEI objective chooses within the tier.
+CEI makes 10% more migrations than whole-chain latency on the real networks and 11% fewer than least-central on the mesh. The other migration differences are unclear.
 
-- 3 tiers was chosen on development seeds and tested once on fresh seeds. It came within the 5% non-inferiority margin of least-central on the real networks (about 2% worse), but not on the generated maps. It uses less power, and its delay is no lower.
-- 8 and 16 tiers were added after that test, on another set of fresh seeds. 16 tiers had no development run. Their non-inferiority tests, written down before those runs but not publicly registered, were not met.
-- 16 tiers reproduces least-central's ordering (identical central-failure results in 97 of 100 BA scenarios, and 37 of 100 on the hexagonal mesh, where equally central servers break ties differently), so it is a sanity check, not a method.
+### Other findings
+
+These are also secondary. The intervals are in `results/round4/secondary.csv`.
+
+- **Neighbourhood failure** (a random site and its neighbours): compared with whole-chain latency, CEI hits 7% fewer users on the Barabási–Albert maps and 5% more on the real networks, with no clear difference on the mesh. Compared with least-central, it hits 13% and 6% more on the generated maps, with no clear difference on the real networks.
+- **Recovery:** when the busiest servers fail and registry hosts can fail too, 59–61% of CEI runs have every service up again within the 300 simulated seconds. The figures are 36–54% for whole-chain latency and 40–54% for least-central. In a separate set of runs, registry hosts are spared and the failed servers return after 120 seconds. There every run recovers, and CEI recovers sooner than both.
+- **Random failures with registry hosts (added after the runs):** if registry hosts can fail too, CEI is no longer clearly worse than whole-chain latency on the generated maps. On the real networks it still hits 4% more users.
+- **Load and SLAs** (exploratory, 30 seeds per topology unless noted): against whole-chain latency, CEI has no clear gain in central failures at 30 or 36 users, or with 15 and 25 ms SLAs. With 12 users the gain is 39% on the Barabási–Albert maps and 26% on the mesh, but random failures then hit 20% and 14% more users. The gain in central failures holds with 18 users, looser SLAs, 2–10 ms links, 225 sites (mesh only, 10 seeds), and 64 single-service users whose demand ignores or follows centrality.
+- **Three centrality tiers** (`centrality_bands=3`): 2–17% more users hit than least-central when central servers fail, but 3–6% fewer when the busiest ones fail, and 1–2% less power.
 
 ### Which policy to use
 
-These recommendations are provisional until the rerun.
+- **Central sites are the main worry:** `SLAFilteredPlacement(rule="least_central")`. `CriticalityAwarePlacement(centrality_bands=3)` comes close on the real networks and uses slightly less power.
+- **Busy servers are the main worry:** `CriticalityAwarePlacement()`. On the main measure it is clearly the best of the seven policies only on the real networks, and there `centrality_bands=3` does about as well if users at failed sites are counted too. On the generated maps, CEI without centrality does about as well on the main measure, and so does plain load balancing on the Barabási–Albert maps.
+- **Delay matters most:** `WholeChainLatencyPlacement()`. It also hits the fewest users in random failures on the real networks. In random failures on the generated maps, least-central does about as well.
 
-- For the lowest exposure to failures of central sites, use `SLAFilteredPlacement(rule="least_central")`. This may not hold when the busiest servers fail.
-- `CriticalityAwarePlacement(centrality_bands=3)` is about 2% worse than that on real-network-like topologies and 9–11% worse on the generated maps, for 1–2% less power with servers on.
-- The untiered objective has 2–5% lower delay and up to 4% less power than least-central, but many more users are hit when central sites fail.
-- In the round-1 sweep, λ = 0.9 was at least as good as the default λ = 0.35 everywhere, and significantly better on random-failure reach (by 6–9%) and power (by 5–8%). It has not been tested on fresh seeds.
+These results come from simulations with synthetic servers, applications and movement. The real networks supply only the site locations and links. Failure sizes and times are choices, not estimates from outage data. Test the policies on your own network before relying on them.
 
-### Where the advantage over latency-aware placement holds
+### Data and scripts
 
-The comparisons with latency-aware placement in this section use the original baseline and need to be rerun.
+`results/round4/` has the 27 main tests, the secondary comparisons, the comparison added afterwards and the individual runs. To repeat the analysis:
 
-- It holds with link delays of 2–10 ms, with stateful services and on a 225-site map. Against least-central it does not hold in any of these.
-- It does not shrink when user demand follows centrality, up to ρ = 0.81 on the hexagonal mesh and 0.57 on the Barabási–Albert maps. These runs use single-service applications, so the chain problems do not affect them. The Milan study's regime, ρ = 0.95 against demand-based k-median placement, was not reached.
-- It grows with SLA slack and shrinks with load. At about 90% CPU load on the hexagonal mesh it is gone.
-- If idle servers could be switched off, first-fit would draw about 13% less power than CEI on the generated maps and 9% less on the real networks, but 10–27% of its user-application steps miss the SLA.
+```bash
+pip install pandas
+gunzip -k results/round4/runs.jsonl.gz
+python experiments/analyze_round4.py results/round4
+```
+
+To repeat the simulations, which took 3 hours 38 minutes on 6 cores of a laptop:
+
+```bash
+python experiments/round4.py --zoo ZOO_DIR --out results/rerun
+```
+
+`ZOO_DIR` is a folder with the `.graphml` files from github.com/mroughan/InternetTopologyZoo at commit `5111884`. The published runs used commit `12c2572` of this repository.
 
 ## Citation
 
